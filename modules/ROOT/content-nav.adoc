@@ -40,6 +40,8 @@
 *** xref:life-sciences/quality/deviation-root-cause.adoc[Deviation Root Cause & CAPA]
 *** xref:life-sciences/quality/recall-traceability.adoc[Recall Scoping & Traceability]
 *** xref:life-sciences/quality/unified-quality-graph.adoc[The Unified Quality Graph]
+** xref:life-sciences/public-health/index.adoc[]
+*** xref:life-sciences/public-health/hospital-outbreak-tracing.adoc[Hospital Outbreak Tracing]
 
 
 * xref:manufacturing/index.adoc[]

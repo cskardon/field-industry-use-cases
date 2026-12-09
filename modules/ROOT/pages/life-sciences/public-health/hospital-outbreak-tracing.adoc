@@ -1,0 +1,374 @@
+= Hospital Outbreak Tracing
+:description: Trace who shared space with an infected patient, directly or through a chain of ward transfers, using time-aware path queries over patient movement data.
+
+// Proposed location in neo4j-documentation/field-industry-use-cases:
+// modules/ROOT/pages/life-sciences/public-health/hospital-outbreak-tracing.adoc
+// Proposed category: Public Health (new), with the sibling pages in this section.
+
+Trace who shared space with an infected patient, directly or through a chain of ward transfers, using time-aware path queries over patient movement data.
+
+== Introduction
+
+When a patient tests positive for a transmissible organism, hospital Infection Prevention and Control (IPC) teams need to work out quickly who else may have been exposed. The evidence is spread across patient movement records (admissions, transfers and bed moves) and microbiology results, which usually sit in separate systems.
+
+The difficulty is that exposure depends on time as well as place. Two patients on the same ward at different times did not meet, and a patient exposed on one ward may move to another and expose people there. Following those chains in a relational database means another join, or a recursive query, for every extra hop.
+
+In a graph, patients, beds, wards and time-stamped stays are connected directly. "Who could have been exposed, directly or through transfers?" becomes a path query whose length is part of the pattern.
+
+== Scenario
+
+An IPC team at a National Health Service (NHS) hospital Trust receives a positive screening result for carbapenemase-producing Enterobacterales (CPE) from a patient in an Intensive Care Unit (ICU). The team needs answers to four questions:
+
+* Which patients shared a ward with the index case, at the same time, while the index case may have been infectious?
+* Which of those patients were later moved to other wards, and who did they meet there?
+* Which wards had the most exposed patients?
+* Did anyone exposed through a chain of transfers go on to test positive?
+
+// Figure 1. Timeline of the scenario: stays, overlaps and transfers.
+// image::hospital-outbreak-tracing-scenario.png[Timeline of patient stays across four wards]
+
+== Solution
+
+Each period a patient spends in a bed is modelled as a `Stay` node with a start and end time, linked to the patient and to a bed, which belongs to a ward. Consecutive stays for the same patient are chained with `NEXT_STAY`, which records transfers.
+
+When data is loaded, an `OVERLAPS` relationship is derived between stays of different patients that occupied the same ward at the same time. It stores the ward and the exact overlap interval. Two kinds of query then answer the scenario:
+
+* **Direct contacts** follow one `OVERLAPS` relationship from the index case's stays.
+* **Contacts through transfers** follow an `OVERLAPS` relationship, then zero or more `NEXT_STAY` relationships, then a second `OVERLAPS` relationship, with a time rule that keeps the chain in a plausible order.
+
+Microbiology results attach to patients, so the same graph can check whether exposed patients later tested positive.
+
+== Modelling
+
+The demo uses **synthetic** data shaped like the movement and results data an NHS Trust holds in its Patient Administration System (PAS) and laboratory system. The model is deliberately small.
+
+=== Data Model
+
+==== Overview
+
+// Figure 2. Data model for hospital outbreak tracing.
+// image::hospital-outbreak-tracing-data-model.png[Six node types connected by seven relationship types]
+
+==== Nodes
+
+* `Patient`: a pseudonymised patient identifier (`patientId`).
+* `Ward`: a hospital ward, with `code` and `name`.
+* `Bed`: a bed (`bedId`) that belongs to one ward.
+* `Stay`: a period in one bed, with `startTime` and `endTime`.
+* `MicrobiologyResult`: a laboratory result, with `collectedAt`. Its outcome is a second label, `Positive` or `Negative`.
+* `Organism`: the organism tested for, with `code` and `name`.
+
+==== Relationships
+
+* `(:Patient)-[:HAD_STAY]->(:Stay)`
+* `(:Stay)-[:IN_BED]->(:Bed)`
+* `(:Bed)-[:IN_WARD]->(:Ward)`
+* `(:Stay)-[:NEXT_STAY]->(:Stay)`: the patient's next stay, which records a transfer.
+* `(:Stay)-[:OVERLAPS {ward, overlapStart, overlapEnd}]->(:Stay)`: derived at load time, stored once per pair of stays. The relationship is symmetric, so queries match it without a direction.
+* `(:Patient)-[:HAS_RESULT]->(:MicrobiologyResult)`
+* `(:MicrobiologyResult)-[:TESTED_FOR]->(:Organism)`
+
+==== Demo Data
+
+The script creates eight patients, four wards, eleven beds and eleven stays, plus three microbiology results. Patient `P01` is the index case. The data is built so that each query returns a small, checkable answer:
+
+[cols="1,2,3",options="header"]
+|===
+|Patient |Expected role |Why
+
+|P02, P03, P05
+|Direct contacts
+|Shared the Acute Medical Unit (P02, P03) or the Intensive Care Unit (P05) with P01 at the same time.
+
+|P04
+|Indirect contact
+|Arrived on the Acute Medical Unit after P01 had moved to ICU, but overlapped with P02, who was already exposed.
+
+|P06
+|Indirect contact
+|Overlapped with P02 on the Renal Ward after P02 was transferred there. Later tested positive.
+
+|P08
+|Indirect contact
+|Overlapped with P03 on the Surgical Ward after P03 was transferred there.
+
+|P07
+|Not a contact
+|Was on the Renal Ward, but left before P02 arrived. Same ward, different time.
+|===
+
+[source,cypher]
+----
+// Hospital outbreak tracing: synthetic demo data
+// All data below is SYNTHETIC. No real patients, wards or results.
+
+// 0. Constraints
+CREATE CONSTRAINT patient_id IF NOT EXISTS FOR (p:Patient) REQUIRE p.patientId IS UNIQUE;
+CREATE CONSTRAINT ward_code IF NOT EXISTS FOR (w:Ward) REQUIRE w.code IS UNIQUE;
+CREATE CONSTRAINT bed_id IF NOT EXISTS FOR (b:Bed) REQUIRE b.bedId IS UNIQUE;
+CREATE CONSTRAINT stay_id IF NOT EXISTS FOR (s:Stay) REQUIRE s.stayId IS UNIQUE;
+CREATE CONSTRAINT result_id IF NOT EXISTS FOR (r:MicrobiologyResult) REQUIRE r.resultId IS UNIQUE;
+CREATE CONSTRAINT organism_code IF NOT EXISTS FOR (o:Organism) REQUIRE o.code IS UNIQUE;
+
+// 1. Wards and beds
+UNWIND [
+  {code: 'AMU', name: 'Acute Medical Unit', beds: 4},
+  {code: 'SUR', name: 'Surgical Ward', beds: 2},
+  {code: 'ICU', name: 'Intensive Care Unit', beds: 2},
+  {code: 'REN', name: 'Renal Ward', beds: 3}
+] AS w
+MERGE (ward:Ward {code: w.code})
+SET ward.name = w.name
+WITH ward, w
+UNWIND range(1, w.beds) AS n
+WITH ward, w.code + '-0' + toString(n) AS bedId
+MERGE (b:Bed {bedId: bedId})
+MERGE (b)-[:IN_WARD]->(ward);
+
+// 2. Organism and patients
+MERGE (:Organism {code: 'CPE', name: 'Carbapenemase-producing Enterobacterales'});
+
+UNWIND range(1, 8) AS n
+MERGE (:Patient {patientId: 'P0' + toString(n)});
+
+// 3. Time-stamped stays (one stay = one patient in one bed for a period)
+UNWIND [
+  {stayId: 'S01a', patientId: 'P01', bedId: 'AMU-01', startTime: '2026-01-05T09:00:00', endTime: '2026-01-09T14:00:00'},
+  {stayId: 'S01b', patientId: 'P01', bedId: 'ICU-01', startTime: '2026-01-09T15:00:00', endTime: '2026-01-14T10:00:00'},
+  {stayId: 'S02a', patientId: 'P02', bedId: 'AMU-02', startTime: '2026-01-06T10:00:00', endTime: '2026-01-10T12:00:00'},
+  {stayId: 'S02b', patientId: 'P02', bedId: 'REN-01', startTime: '2026-01-10T14:00:00', endTime: '2026-01-18T09:00:00'},
+  {stayId: 'S03a', patientId: 'P03', bedId: 'AMU-03', startTime: '2026-01-07T08:00:00', endTime: '2026-01-08T16:00:00'},
+  {stayId: 'S03b', patientId: 'P03', bedId: 'SUR-02', startTime: '2026-01-08T17:00:00', endTime: '2026-01-15T10:00:00'},
+  {stayId: 'S04a', patientId: 'P04', bedId: 'AMU-04', startTime: '2026-01-10T10:00:00', endTime: '2026-01-12T11:00:00'},
+  {stayId: 'S05a', patientId: 'P05', bedId: 'ICU-02', startTime: '2026-01-10T09:00:00', endTime: '2026-01-13T18:00:00'},
+  {stayId: 'S06a', patientId: 'P06', bedId: 'REN-02', startTime: '2026-01-12T09:00:00', endTime: '2026-01-17T10:00:00'},
+  {stayId: 'S07a', patientId: 'P07', bedId: 'REN-03', startTime: '2026-01-02T09:00:00', endTime: '2026-01-09T10:00:00'},
+  {stayId: 'S08a', patientId: 'P08', bedId: 'SUR-01', startTime: '2026-01-05T09:00:00', endTime: '2026-01-11T10:00:00'}
+] AS s
+MATCH (p:Patient {patientId: s.patientId})
+MATCH (b:Bed {bedId: s.bedId})
+MERGE (st:Stay {stayId: s.stayId})
+SET st.startTime = datetime(s.startTime), st.endTime = datetime(s.endTime)
+MERGE (p)-[:HAD_STAY]->(st)
+MERGE (st)-[:IN_BED]->(b);
+
+// 4. Link each patient's consecutive stays (the transfer chain)
+MATCH (p:Patient)-[:HAD_STAY]->(s:Stay)
+WITH p, s ORDER BY s.startTime
+WITH p, collect(s) AS stays
+WHERE size(stays) > 1
+UNWIND range(0, size(stays) - 2) AS i
+WITH stays[i] AS fromStay, stays[i + 1] AS toStay
+MERGE (fromStay)-[:NEXT_STAY]->(toStay);
+
+// 5. Microbiology results: the outcome is stored as a Positive or Negative label.
+UNWIND [
+  {resultId: 'M01', patientId: 'P01', collected: '2026-01-12T08:30:00'},
+  {resultId: 'M03', patientId: 'P06', collected: '2026-01-16T09:00:00'}
+] AS m
+MATCH (p:Patient {patientId: m.patientId})
+MATCH (o:Organism {code: 'CPE'})
+MERGE (r:MicrobiologyResult:Positive {resultId: m.resultId})
+SET r.collectedAt = datetime(m.collected)
+MERGE (p)-[:HAS_RESULT]->(r)
+MERGE (r)-[:TESTED_FOR]->(o);
+
+UNWIND [
+  {resultId: 'M02', patientId: 'P05', collected: '2026-01-14T09:00:00'}
+] AS m
+MATCH (p:Patient {patientId: m.patientId})
+MATCH (o:Organism {code: 'CPE'})
+MERGE (r:MicrobiologyResult:Negative {resultId: m.resultId})
+SET r.collectedAt = datetime(m.collected)
+MERGE (p)-[:HAS_RESULT]->(r)
+MERGE (r)-[:TESTED_FOR]->(o);
+
+// 6. Derive OVERLAPS: two different patients in the same ward at the same time.
+//    Stored once per pair of stays (the relationship is symmetric); queries ignore its direction.
+MATCH (pa:Patient)-[:HAD_STAY]->(a:Stay)-[:IN_BED]->(:Bed)-[:IN_WARD]->(w:Ward)
+MATCH (w)<-[:IN_WARD]-(:Bed)<-[:IN_BED]-(b:Stay)<-[:HAD_STAY]-(pb:Patient)
+WHERE a.stayId < b.stayId
+  AND pa <> pb
+  AND a.startTime < b.endTime
+  AND b.startTime < a.endTime
+WITH a, b, w,
+     CASE WHEN a.startTime > b.startTime THEN a.startTime ELSE b.startTime END AS overlapStart,
+     CASE WHEN a.endTime < b.endTime THEN a.endTime ELSE b.endTime END AS overlapEnd
+MERGE (a)-[o:OVERLAPS]->(b)
+SET o.ward = w.code, o.overlapStart = overlapStart, o.overlapEnd = overlapEnd;
+----
+
+To confirm the load worked, run the check below. It should return 8 patients, 11 stays, 4 wards, 11 beds, 3 results and 7 `OVERLAPS` relationships.
+
+[source,cypher]
+----
+// Sanity check after loading: expect 8 patients, 11 stays, 4 wards, 11 beds, 3 results, 7 OVERLAPS relationships
+MATCH (p:Patient) WITH count(p) AS patients
+MATCH (s:Stay) WITH patients, count(s) AS stays
+MATCH (w:Ward) WITH patients, stays, count(w) AS wards
+MATCH (b:Bed) WITH patients, stays, wards, count(b) AS beds
+MATCH (r:MicrobiologyResult) WITH patients, stays, wards, beds, count(r) AS results
+MATCH ()-[o:OVERLAPS]->() RETURN patients, stays, wards, beds, results, count(o) AS overlapRelationships;
+----
+
+==== Schema
+
+[source,cypher]
+----
+CALL db.schema.visualization();
+----
+
+// Figure 3. Schema visualisation of the loaded graph.
+// image::hospital-outbreak-tracing-schema.png[Schema visualisation]
+
+=== Simplifications
+
+The queries use rules chosen to keep the example readable. Real thresholds depend on the organism and on local IPC policy.
+
+* Shared space is the **ward**. A real analysis may use bay, room or bed proximity.
+* The index case is the patient with the earliest positive result. A real investigation may identify an earlier, undetected source.
+* The exposure window starts 7 days before specimen collection and has no fixed end.
+* Incubation periods and infectious periods are ignored.
+* Time-aware chains allow up to three transfers (`NEXT_STAY*0..3`) after the first contact.
+
+== Cypher Queries
+
+Run `load.cypher` first. The queries start from the positive result and work backwards to the index case, so no patient is named in advance. Here the index case is the patient with the earliest positive CPE result, which is `P01`.
+
+=== Which patient is the index case and when does the exposure window start?
+
+Expected result: P01, with specimen collected on 2026-01-12 and the exposure window starting on 2026-01-05. P06 also tested positive, but later.
+
+[source,cypher]
+----
+// Work backwards from the positive results to the index case: the earliest positive CPE result.
+// The exposure window is a 7-day look-back from specimen collection (an illustrative rule).
+MATCH (idx:Patient)-[:HAS_RESULT]->(r:MicrobiologyResult:Positive)
+      -[:TESTED_FOR]->(o:Organism {code: 'CPE'})
+RETURN idx.patientId AS indexCase,
+       o.name AS organism,
+       r.collectedAt AS specimenCollected,
+       r.collectedAt - duration({days: 7}) AS exposureWindowStart
+ORDER BY specimenCollected
+LIMIT 1;
+----
+
+=== Who shared a ward with the index case at the same time?
+
+Expected result: P02, P03 and P05.
+
+[source,cypher]
+----
+// Who shared a ward with the index case, at the same time, inside the exposure window?
+MATCH (idx:Patient)-[:HAS_RESULT]->(r:MicrobiologyResult:Positive)
+      -[:TESTED_FOR]->(:Organism {code: 'CPE'})
+WITH idx, r ORDER BY r.collectedAt LIMIT 1
+WITH idx, r.collectedAt - duration({days: 7}) AS windowStart
+MATCH (idx)-[:HAD_STAY]->(:Stay)-[o:OVERLAPS]-(:Stay)<-[:HAD_STAY]-(c:Patient)
+WHERE o.overlapEnd >= windowStart
+RETURN c.patientId AS contact,
+       o.ward AS ward,
+       o.overlapStart AS sharedFrom,
+       o.overlapEnd AS sharedTo
+ORDER BY sharedFrom;
+----
+
+=== Who was exposed through a chain of transfers?
+
+Expected result: P08, P04 and P06, ordered by the time they met the exposed contact. P07 is not returned, because no stay of P07 overlaps in time with P02.
+
+[source,cypher]
+----
+// Who was exposed indirectly, through a chain of transfers?
+// Step 1: the index case overlaps a direct contact (s1).
+// Step 2: that contact, now or after later transfers (NEXT_STAY), overlaps someone else.
+// Time rule: the second overlap must end no earlier than the first one began,
+// so the direct contact was already exposed when they met the second patient.
+MATCH (idx:Patient)-[:HAS_RESULT]->(r:MicrobiologyResult:Positive)
+      -[:TESTED_FOR]->(:Organism {code: 'CPE'})
+WITH idx, r ORDER BY r.collectedAt LIMIT 1
+WITH idx, r.collectedAt - duration({days: 7}) AS windowStart
+MATCH (idx)-[:HAD_STAY]->(:Stay)-[d:OVERLAPS]-(:Stay)<-[:HAD_STAY]-(directPatient:Patient)
+WHERE d.overlapEnd >= windowStart
+WITH idx, windowStart, collect(DISTINCT directPatient) AS directContacts
+MATCH (idx)-[:HAD_STAY]->(:Stay)-[o1:OVERLAPS]-(s1:Stay)<-[:HAD_STAY]-(c1:Patient)
+WHERE o1.overlapEnd >= windowStart
+MATCH (s1)-[:NEXT_STAY*0..3]->(:Stay)-[o2:OVERLAPS]-(:Stay)<-[:HAD_STAY]-(c2:Patient)
+WHERE o2.overlapEnd >= o1.overlapStart
+  AND c2 <> idx
+  AND NOT c2 IN directContacts
+RETURN DISTINCT c2.patientId AS indirectContact,
+       c1.patientId AS exposedVia,
+       o2.ward AS ward,
+       o2.overlapStart AS sharedFrom,
+       o2.overlapEnd AS sharedTo
+ORDER BY sharedFrom;
+----
+
+=== Which wards need attention first?
+
+Expected result: the Acute Medical Unit (AMU) with 2 exposed patients, then the Intensive Care Unit (ICU) with 1.
+
+[source,cypher]
+----
+// Which wards need attention first? Count direct contacts per ward.
+MATCH (idx:Patient)-[:HAS_RESULT]->(r:MicrobiologyResult:Positive)
+      -[:TESTED_FOR]->(:Organism {code: 'CPE'})
+WITH idx, r ORDER BY r.collectedAt LIMIT 1
+WITH idx, r.collectedAt - duration({days: 7}) AS windowStart
+MATCH (idx)-[:HAD_STAY]->(:Stay)-[o:OVERLAPS]-(:Stay)<-[:HAD_STAY]-(c:Patient)
+WHERE o.overlapEnd >= windowStart
+RETURN o.ward AS ward, count(DISTINCT c) AS exposedPatients
+ORDER BY exposedPatients DESC, ward;
+----
+
+=== Did anyone exposed through a chain of transfers test positive?
+
+Expected result: one path, ending at P06.
+
+[source,cypher]
+----
+// Did anyone exposed through a two-step chain later test positive for the same organism?
+// Returns paths, so run it in Neo4j Explore or the Query tool's graph view.
+MATCH (idx:Patient)-[:HAS_RESULT]->(r:MicrobiologyResult:Positive)
+      -[:TESTED_FOR]->(:Organism {code: 'CPE'})
+WITH idx, r ORDER BY r.collectedAt LIMIT 1
+MATCH p = (idx)-[:HAD_STAY]->(:Stay)-[o1:OVERLAPS]-(s1:Stay)
+          -[:NEXT_STAY*0..3]->(:Stay)-[o2:OVERLAPS]-(:Stay)<-[:HAD_STAY]-(c:Patient)
+          -[:HAS_RESULT]->(:MicrobiologyResult:Positive)-[:TESTED_FOR]->(:Organism {code: 'CPE'})
+WHERE o2.overlapEnd >= o1.overlapStart
+  AND c <> idx
+RETURN p;
+----
+
+== Graph Data Science
+
+With a patient contact graph projected from `OVERLAPS`, https://neo4j.com/docs/graph-data-science/current/[Graph Data Science (GDS)] can support further analysis:
+
+* **Community detection** to find clusters of patients who are connected through shared stays.
+* **Centrality** to find wards, beds or patients that sit on many exposure paths.
+* **Path finding** to trace the shortest exposure route between two patients with positive results.
+* **Similarity** to compare movement histories and flag patients with similar exposure patterns.
+
+== Using Real Data
+
+Real patient movement and results data is personal data. A pilot with an NHS Trust would need a Data Protection Impact Assessment, approval from the Trust's Caldicott Guardian, and a suitable secure environment for the data. This page uses synthetic data only.
+
+== Real World Examples
+
+Published studies show network approaches applied to hospital outbreaks. This page does not claim that these studies used Neo4j.
+
+=== Bern, Switzerland: vancomycin-resistant enterococci
+
+Atkinson and colleagues applied a network graph method to a vancomycin-resistant _Enterococcus faecium_ outbreak at a 900-bed university hospital in Bern, covering healthcare personnel, medical devices and patient rooms. They reported that screening guided by the graph would have needed about 40% fewer screens than screening based on proximity, while finding additional positive patients [1].
+
+=== London, UK: spatial-temporal proximity
+
+The Spatial-temporal Epidemiological Proximity (StEP) model defines contacts using patient movement flows rather than strict same-place, same-time criteria. It was applied in a large London hospital Trust to carbapenemase-producing Enterobacteriaceae outbreaks and a COVID-19 outbreak involving 90 patients. It found missing contacts that linked clusters that had looked unconnected [2].
+
+== References and Resources
+
+. Atkinson A, Ellenberger B, Piezzi V, et al. Extending outbreak investigation with machine learning and graph theory: benefits of new tools with application to a nosocomial outbreak of a multidrug-resistant organism. _Infect Control Hosp Epidemiol_. 2023;44(2). doi:10.1017/ice.2022.66. Accessed December 9, 2026. https://www.cambridge.org/core/product/DB0BD838E0C2E93D0636E043A6CDA598/core-reader
+. Improved contact tracing using network analysis and spatial-temporal proximity. _Int J Infect Dis_. March 2022. Accessed December 9, 2026. https://doaj.org/article/114a472ce84f41c2b4f1cc806ebc43fd
+. Patient Journey. Neo4j. Accessed December 9, 2026. https://neo4j.com/developer/industry-use-cases/life-sciences/medical-care/patient-journey/ (structure used as the template for this page)
+. Neo4j Graph Data Science. Neo4j. Accessed December 9, 2026. https://neo4j.com/docs/graph-data-science/current/

@@ -99,3 +99,13 @@ Trace the full lifecycle from supplier to distributor and scope a precise recall
 All three examples combined into one connected quality model.
 
 * xref:life-sciences/quality/unified-quality-graph.adoc[The Unified Quality Graph]
+
+== Public Health
+
+Public health focuses on protecting and improving the health of populations through disease prevention, health promotion, and the implementation of effective public health policies and interventions. This could be at a hospital, community, or national level.
+
+=== Hospital Outbreak Tracing
+
+Hospital outbreak tracing involves tracking and analyzing the spread of infectious diseases within healthcare settings to prevent and control outbreaks. It relies on timely data collection, contact tracing, and epidemiological analysis to identify sources of infection and implement effective containment measures.
+
+* xref:life-sciences/public-health/hospital-outbreak-tracing.adoc[Hospital Outbreak Tracing]
